@@ -1,6 +1,8 @@
 package com.jridder.cloudphotos
 
 import android.app.Application
+import android.content.Intent
+import android.net.Uri
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -8,6 +10,7 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -24,10 +27,11 @@ sealed interface Screen {
 }
 
 class LibraryViewModel(app: Application) : AndroidViewModel(app) {
-    private val helper = (app as CloudPhotosApp).helper
+    private val cloudPhotos = app as CloudPhotosApp
+    private val helper = cloudPhotos.helper
     private val store = LibraryStore(app.filesDir)
-    private val account = File(app.filesDir, "account.json")
-    private val sessionDir = File(app.filesDir, "session")
+    private val account = cloudPhotos.account
+    private val sessionDir = cloudPhotos.sessionDir
 
     val media = Media(app.cacheDir) { renewLinks(it) }
 
@@ -40,6 +44,10 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     private val _albums = MutableStateFlow<List<Album>>(emptyList())
     val albums: StateFlow<List<Album>> = _albums
 
+    /** Recently Deleted, newest deletion first as far as known. */
+    private val _deleted = MutableStateFlow<List<Trashed>>(emptyList())
+    val deleted: StateFlow<List<Trashed>> = _deleted
+
     /** What's happening in the background ("Loading your library…"), or null. */
     private val _status = MutableStateFlow<String?>(null)
     val status: StateFlow<String?> = _status
@@ -50,16 +58,21 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     private val _messages = Channel<String>(Channel.BUFFERED)
     val messages = _messages.receiveAsFlow()
 
+    /** Intents to start (share sheets); the activity collects them. */
+    private val _intents = Channel<Intent>(Channel.BUFFERED)
+    val intents = _intents.receiveAsFlow()
+
     fun message(text: String) {
         _messages.trySend(text)
     }
 
     private var syncToken: String? = null
-    private var connected = false
     private var syncing: Job? = null
 
     init {
         viewModelScope.launch { start() }
+        // Camera uploads (and imports) show up through the change feed.
+        viewModelScope.launch { cloudPhotos.uploaded.collect { bringIn() } }
     }
 
     private suspend fun start() {
@@ -69,6 +82,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
             _appleId.value = saved.appleId
             _assets.value = saved.assets.newestFirst()
             _albums.value = saved.albums
+            _deleted.value = saved.deleted.unexpired()
             _screen.value = Screen.Library
         }
         if (!account.exists()) {
@@ -85,7 +99,6 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         try {
             val result = helper.call("connect", params("account" to account.path, "session_dir" to sessionDir.path))
             _appleId.value = result.optString("apple_id").ifEmpty { null }
-            connected = true
             _screen.value = Screen.Library
             return true
         } catch (e: HelperException) {
@@ -104,15 +117,18 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Whether the helper has a session, connecting first if need be. */
+    private suspend fun connected(): Boolean = helper.connected || connect()
+
     fun refresh() {
         viewModelScope.launch {
-            if (connected || connect()) sync()
+            if (connected()) sync()
         }
     }
 
-    private fun sync() {
-        if (syncing?.isActive == true) return
-        syncing = viewModelScope.launch {
+    private fun sync(): Job {
+        syncing?.takeIf { it.isActive }?.let { return it }
+        return viewModelScope.launch {
             try {
                 val token = syncToken
                 if (token == null) {
@@ -133,6 +149,19 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
                 failed(e)
             } finally {
                 _status.value = null
+            }
+        }.also { syncing = it }
+    }
+
+    /** New uploads take iCloud a moment to index: look for them a few times. */
+    private var bringingIn: Job? = null
+
+    private fun bringIn() {
+        bringingIn?.cancel()
+        bringingIn = viewModelScope.launch {
+            for (wait in listOf(3_000L, 10_000L, 30_000L)) {
+                delay(wait)
+                if (connected()) sync().join()
             }
         }
     }
@@ -160,25 +189,62 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-        val deleted = ids(result.optJSONArray("recently_deleted"))
-        val assets = synchronized(found) { found.filter { it.id !in deleted }.newestFirst() }
+        val known = knownAssets()
+        val trashed = trashedList(result.optJSONArray("recently_deleted"), known)
+        val inTrash = trashed.mapTo(HashSet()) { it.asset.id }
+        val assets = synchronized(found) { found.filter { it.id !in inTrash }.newestFirst() }
         syncToken = result.optString("sync_token").ifEmpty { null }
         _assets.value = assets
+        _deleted.value = trashed.unexpired()
         albums?.let { _albums.value = it }
         save()
     }
 
     private suspend fun apply(changes: JSONObject) {
+        val known = knownAssets()
         val byId = LinkedHashMap<String, Asset>()
         _assets.value.associateByTo(byId) { it.id }
+        val trash = LinkedHashMap<String, Trashed>()
+        _deleted.value.associateByTo(trash) { it.asset.id }
+
         val updated = changes.optJSONArray("assets") ?: JSONArray()
         for (i in 0 until updated.length()) {
-            Asset.parse(updated.getJSONObject(i))?.let { byId[it.id] = it }
+            Asset.parse(updated.getJSONObject(i))?.let {
+                byId[it.id] = it
+                trash.remove(it.id) // recovered elsewhere
+            }
         }
-        (ids(changes.optJSONArray("trashed")) + ids(changes.optJSONArray("removed"))).forEach(byId::remove)
+        for (t in trashedList(changes.optJSONArray("trashed"), known)) {
+            byId.remove(t.asset.id)
+            trash[t.asset.id] = t
+        }
+        for (id in ids(changes.optJSONArray("removed"))) {
+            byId.remove(id)
+            trash.remove(id)
+        }
         syncToken = changes.optString("sync_token").ifEmpty { syncToken }
         _assets.value = byId.values.toList().newestFirst()
+        _deleted.value = trash.values.toList().unexpired()
         save()
+    }
+
+    private fun knownAssets(): Map<String, Asset> =
+        _assets.value.associateBy { it.id } + _deleted.value.associate { it.asset.id to it.asset }
+
+    private fun trashedList(array: JSONArray?, known: Map<String, Asset>): List<Trashed> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { i ->
+            when (val item = array.get(i)) {
+                is JSONObject -> Trashed.parse(item, known::get)
+                is String -> known[item]?.let { Trashed(it, null) }
+                else -> null
+            }
+        }
+    }
+
+    private fun List<Trashed>.unexpired(): List<Trashed> {
+        val now = System.currentTimeMillis() / 1000.0
+        return filter { (it.expires ?: Double.MAX_VALUE) > now }.sortedBy { it.expires ?: Double.MAX_VALUE }
     }
 
     private suspend fun save() {
@@ -186,7 +252,8 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         val appleId = _appleId.value
         val assets = _assets.value
         val albums = _albums.value
-        withContext(Dispatchers.IO) { store.save(token, appleId, assets, albums) }
+        val deleted = _deleted.value
+        withContext(Dispatchers.IO) { store.save(token, appleId, assets, albums, deleted) }
     }
 
     /** Fresh download links for [asset]; also kept in the library. */
@@ -194,6 +261,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         val fresh = asset.withUrls(urls)
         withContext(Dispatchers.Main) {
             _assets.value = _assets.value.map { if (it.id == asset.id) fresh else it }
+            _deleted.value = _deleted.value.map { if (it.asset.id == asset.id) it.copy(asset = fresh) else it }
         }
         fresh
     }
@@ -225,11 +293,179 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun failed(e: HelperException) {
         when (e.code) {
-            "needs_signin" -> {
-                connected = false
-                _screen.value = Screen.SignIn(reason = "iCloud needs you to sign in again.")
-            }
+            "needs_signin" -> _screen.value = Screen.SignIn(reason = "iCloud needs you to sign in again.")
             else -> _messages.send(e.message ?: "Something went wrong.")
+        }
+    }
+
+    // ── changing photos ─────────────────────────────────────────────────────
+
+    private fun replace(asset: Asset) {
+        _assets.value = _assets.value.map { if (it.id == asset.id) asset else it }
+    }
+
+    fun setFavorite(asset: Asset, value: Boolean) {
+        replace(asset.withFavorite(value))
+        viewModelScope.launch {
+            try {
+                if (!connected()) throw HelperException("not_connected", "Not connected to iCloud.")
+                helper.call("favorite", params("id" to asset.id, "master" to asset.master, "value" to value))
+                save()
+            } catch (e: HelperException) {
+                replace(asset)
+                _messages.send("Couldn't change the favorite: ${e.message}")
+            }
+        }
+    }
+
+    /** Moves [asset] to Recently Deleted (iCloud keeps it 30 days). */
+    fun delete(asset: Asset) {
+        val before = _assets.value
+        _assets.value = before.filter { it.id != asset.id }
+        _deleted.value = listOf(Trashed(asset, System.currentTimeMillis() / 1000.0 + 30 * 86400)) + _deleted.value
+        viewModelScope.launch {
+            try {
+                if (!connected()) throw HelperException("not_connected", "Not connected to iCloud.")
+                helper.call("delete", params("id" to asset.id, "master" to asset.master))
+                save()
+            } catch (e: HelperException) {
+                _assets.value = before
+                _deleted.value = _deleted.value.filter { it.asset.id != asset.id }
+                _messages.send("Couldn't delete it: ${e.message}")
+            }
+        }
+    }
+
+    fun recover(item: Trashed) {
+        _deleted.value = _deleted.value.filter { it.asset.id != item.asset.id }
+        _assets.value = (_assets.value + item.asset).newestFirst()
+        viewModelScope.launch {
+            try {
+                if (!connected()) throw HelperException("not_connected", "Not connected to iCloud.")
+                helper.call("recover", params("id" to item.asset.id, "master" to item.asset.master))
+                save()
+            } catch (e: HelperException) {
+                _assets.value = _assets.value.filter { it.id != item.asset.id }
+                _deleted.value = listOf(item) + _deleted.value
+                _messages.send("Couldn't recover it: ${e.message}")
+            }
+        }
+    }
+
+    /** Removes [item] from Recently Deleted for good. */
+    fun purge(item: Trashed) {
+        _deleted.value = _deleted.value.filter { it.asset.id != item.asset.id }
+        viewModelScope.launch {
+            try {
+                if (!connected()) throw HelperException("not_connected", "Not connected to iCloud.")
+                helper.call("purge", params("id" to item.asset.id, "master" to item.asset.master))
+                save()
+            } catch (e: HelperException) {
+                _deleted.value = listOf(item) + _deleted.value
+                _messages.send("Couldn't delete it: ${e.message}")
+            }
+        }
+    }
+
+    // ── to and from the phone ───────────────────────────────────────────────
+
+    private suspend fun original(asset: Asset): File? {
+        _status.value = "Downloading ${asset.filename}…"
+        try {
+            return media.file(asset, "original") ?: run {
+                _messages.send("Couldn't download ${asset.filename} from iCloud.")
+                null
+            }
+        } finally {
+            _status.value = null
+        }
+    }
+
+    /** Saves [asset]'s original into the phone's gallery. */
+    fun saveToPhone(asset: Asset) {
+        viewModelScope.launch {
+            val file = original(asset) ?: return@launch
+            try {
+                withContext(Dispatchers.IO) {
+                    Files.saveToPhone(getApplication(), file, asset.filename, (asset.taken * 1000).toLong())
+                }
+                _messages.send("Saved to Pictures › Cloud Photos")
+            } catch (e: Exception) {
+                _messages.send("Couldn't save it: ${e.message}")
+            }
+        }
+    }
+
+    fun share(asset: Asset) {
+        viewModelScope.launch {
+            val file = original(asset) ?: return@launch
+            try {
+                val (shared, mime) = withContext(Dispatchers.IO) { Files.forSharing(getApplication(), file, asset.filename) }
+                _intents.send(Files.shareIntent(getApplication(), shared, mime))
+            } catch (e: Exception) {
+                _messages.send("Couldn't share it: ${e.message}")
+            }
+        }
+    }
+
+    /** A copy of [asset]'s original, for the editor. */
+    suspend fun originalForEditing(asset: Asset): File? = original(asset)
+
+    /** Adds photos and videos from the phone (the picker, or another app's Share). */
+    fun importFrom(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            if (!connected()) {
+                _messages.send("Connect to iCloud first, then try again.")
+                return@launch
+            }
+            var added = 0
+            var duplicates = 0
+            var failed = 0
+            val dir = File(getApplication<Application>().cacheDir, "import")
+            for ((index, uri) in uris.withIndex()) {
+                _status.value = "Importing to iCloud · ${index + 1} of ${uris.size}"
+                val folder = File(dir, index.toString())
+                try {
+                    val file = withContext(Dispatchers.IO) { Files.copyIn(getApplication(), uri, folder) }
+                    val result = helper.call("import", params("path" to file.path))
+                    if (result.optBoolean("duplicate")) duplicates++ else added++
+                } catch (e: HelperException) {
+                    failed++
+                    if (e.code == "needs_signin" || e.code == "not_connected") {
+                        failed += uris.size - index - 1
+                        break
+                    }
+                } catch (e: Exception) {
+                    failed++
+                } finally {
+                    withContext(Dispatchers.IO) { folder.deleteRecursively() }
+                }
+            }
+            _status.value = null
+            _messages.send(importSummary(added, duplicates, failed))
+            if (added > 0) bringIn()
+        }
+    }
+
+    /** Uploads an edited copy ([file], a JPEG) as a new photo. */
+    suspend fun saveEdit(file: File): Boolean {
+        _status.value = "Saving to iCloud…"
+        try {
+            if (!connected()) throw HelperException("not_connected", "Not connected to iCloud.")
+            val result = helper.call("upload", params("path" to file.path))
+            result.optJSONObject("asset")?.let(Asset::parse)?.let { asset ->
+                _assets.value = (_assets.value.filter { it.id != asset.id } + asset).newestFirst()
+                save()
+            }
+            _messages.send("Saved as a new photo")
+            bringIn()
+            return true
+        } catch (e: HelperException) {
+            _messages.send("Couldn't save the edit: ${e.message}")
+            return false
+        } finally {
+            _status.value = null
         }
     }
 
@@ -277,28 +513,43 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
             syncToken = null
             _assets.value = emptyList()
             _albums.value = emptyList()
+            _deleted.value = emptyList()
             withContext(Dispatchers.IO) { store.clear() }
         }
         _appleId.value = appleId
-        connected = true
         _screen.value = Screen.Library
+        DriveService.signedInOrOut(getApplication())
         sync()
+        CameraUpload.runNow(getApplication())
+    }
+
+    /** iCloud Drive, through the iCloud Drive app; a hint if it isn't installed. */
+    fun openDrive() {
+        val app = getApplication<CloudPhotosApp>()
+        val intent = DriveService.openDriveIntent(app)
+        if (intent == null) {
+            viewModelScope.launch { _messages.send("Install the iCloud Drive app to see iCloud Drive in the Files app.") }
+        } else {
+            viewModelScope.launch { _intents.send(intent) }
+        }
     }
 
     fun signOut() {
         viewModelScope.launch {
             syncing?.cancel()
-            connected = false
             syncToken = null
             _assets.value = emptyList()
             _albums.value = emptyList()
+            _deleted.value = emptyList()
             _appleId.value = null
+            CameraUpload.setEnabled(getApplication(), false)
             withContext(Dispatchers.IO) {
                 account.delete()
                 sessionDir.deleteRecursively()
                 store.clear()
                 media.clear()
             }
+            DriveService.signedInOrOut(getApplication())
             _screen.value = Screen.SignIn()
         }
     }
@@ -314,4 +565,14 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+}
+
+fun importSummary(added: Int, duplicates: Int, failed: Int): String {
+    fun items(n: Int) = if (n == 1) "1 item" else "$n items"
+    val parts = buildList {
+        if (added > 0) add("Imported ${items(added)}")
+        if (duplicates > 0) add(if (duplicates == 1) "1 was already in iCloud" else "$duplicates were already in iCloud")
+        if (failed > 0) add("${items(failed)} couldn't be imported")
+    }
+    return parts.joinToString(" · ").ifEmpty { "Nothing to import" }
 }

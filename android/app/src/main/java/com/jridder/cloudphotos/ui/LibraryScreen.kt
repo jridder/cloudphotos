@@ -26,7 +26,15 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.PhotoAlbum
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Surface
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -81,16 +89,22 @@ private const val ALL = "all"
 /** photos_helper.SMART_ALBUMS */
 private val SMART_ORDER = listOf("Favorites", "Screenshots", "Videos", "Live", "Panoramas", "Slo-mo", "Time-lapse", "Bursts")
 
-/** The signed-in app: Library and Albums tabs, an album's photos, and the viewer. */
+private const val DELETED = "deleted"
+
+/** The signed-in app: Library and Albums tabs, albums, the viewer, the editor and upload settings. */
 @Composable
 fun LibraryRoot(model: LibraryViewModel) {
     val assets by model.assets.collectAsStateWithLifecycle()
     val albums by model.albums.collectAsStateWithLifecycle()
+    val deleted by model.deleted.collectAsStateWithLifecycle()
+    val status by model.status.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableStateOf(ALL) }
     var openAlbum by rememberSaveable { mutableStateOf<String?>(null) }
-    // The viewer: which list it pages through (ALL or an album id) and the item.
+    // The viewer: which list it pages through (ALL, DELETED or an album id) and the item.
     var viewSource by rememberSaveable { mutableStateOf<String?>(null) }
     var viewing by rememberSaveable { mutableStateOf<String?>(null) }
+    var editing by rememberSaveable { mutableStateOf<String?>(null) }
+    var settings by rememberSaveable { mutableStateOf(false) }
     val libraryGrid = rememberLazyGridState()
     val snackbar = remember { SnackbarHostState() }
 
@@ -99,65 +113,142 @@ fun LibraryRoot(model: LibraryViewModel) {
     val byId = remember(assets) { assets.associateBy { it.id } }
     val album = openAlbum?.let { id -> albums.firstOrNull { it.id == id } }
     val albumAssets = remember(album, byId) { album?.let { a -> a.assetIds.mapNotNull(byId::get).newestFirst() } ?: emptyList() }
+    val deletedAssets = remember(deleted) { deleted.map { it.asset } }
 
-    val viewList = if (viewSource == ALL) assets else albumAssets
+    val viewList = when (viewSource) {
+        ALL -> assets
+        DELETED -> deletedAssets
+        else -> albumAssets
+    }
     val open = viewing?.let { id -> viewList.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
-    if (open != null) {
-        BackHandler { viewing = null }
-        ViewerScreen(
-            viewList, open, model.media,
-            link = model::link,
-            onMessage = model::message,
-            onClose = { viewing = null },
-            onPage = { viewing = viewList[it].id },
-        )
-        return
+    val editAsset = editing?.let { id -> byId[id] }
+
+    /** After removing [asset] from the list on screen, show its neighbor (or close). */
+    fun stepAway(asset: Asset) {
+        val i = viewList.indexOfFirst { it.id == asset.id }
+        viewing = viewList.getOrNull(i + 1)?.id ?: viewList.getOrNull(i - 1)?.id
     }
 
-    Scaffold(
-        bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = tab == ALL,
-                    onClick = { tab = ALL },
-                    icon = { Icon(Icons.Filled.PhotoLibrary, contentDescription = null) },
-                    label = { Text("Library") },
-                )
-                NavigationBarItem(
-                    selected = tab != ALL,
-                    onClick = {
-                        if (tab != ALL) openAlbum = null
-                        tab = "albums"
-                    },
-                    icon = { Icon(Icons.Outlined.PhotoAlbum, contentDescription = null) },
-                    label = { Text("Albums") },
-                )
-            }
-        },
-        snackbarHost = { SnackbarHost(snackbar) },
-        // Each tab's own top bar handles the status bar.
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-    ) { outer ->
-        val inner = Modifier.padding(bottom = outer.calculateBottomPadding()).consumeWindowInsets(outer)
+    Box(Modifier.fillMaxSize()) {
         when {
-            tab == ALL -> LibraryScreen(model, assets, libraryGrid, inner, onOpen = {
-                viewSource = ALL
-                viewing = it.id
-            })
-            album != null -> {
-                BackHandler { openAlbum = null }
-                key(album.id) {
-                    AlbumScreen(album, albumAssets, model.media, inner, onBack = { openAlbum = null }, onOpen = {
-                        viewSource = album.id
-                        viewing = it.id
-                    })
+            editAsset != null -> EditorScreen(editAsset, model, onClose = { editing = null })
+            settings -> UploadSettingsScreen(onBack = { settings = false })
+            open != null -> {
+                BackHandler { viewing = null }
+                val actions = if (viewSource == DELETED) {
+                    ViewerActions.Deleted(
+                        daysLeft = { a -> deleted.firstOrNull { it.asset.id == a.id }?.daysLeft() },
+                        onRecover = { a ->
+                            deleted.firstOrNull { it.asset.id == a.id }?.let {
+                                stepAway(a)
+                                model.recover(it)
+                            }
+                        },
+                        onPurge = { a ->
+                            deleted.firstOrNull { it.asset.id == a.id }?.let {
+                                stepAway(a)
+                                model.purge(it)
+                            }
+                        },
+                    )
+                } else {
+                    ViewerActions.Library(
+                        onFavorite = model::setFavorite,
+                        onShare = model::share,
+                        onEdit = { editing = it.id },
+                        onDelete = { a ->
+                            stepAway(a)
+                            model.delete(a)
+                        },
+                        onSaveToPhone = model::saveToPhone,
+                    )
+                }
+                // A new pager when the list shrinks, starting on the item that's now shown.
+                key(viewSource, viewList.size) {
+                    ViewerScreen(
+                        viewList, open, model.media,
+                        link = model::link,
+                        onMessage = model::message,
+                        onClose = { viewing = null },
+                        onPage = { viewing = viewList[it].id },
+                        actions = actions,
+                    )
                 }
             }
-            else -> {
-                BackHandler { tab = ALL }
-                AlbumsScreen(albums, byId, model.media, inner, onOpen = { openAlbum = it.id })
+            else -> Scaffold(
+                bottomBar = {
+                    NavigationBar {
+                        NavigationBarItem(
+                            selected = tab == ALL,
+                            onClick = { tab = ALL },
+                            icon = { Icon(Icons.Filled.PhotoLibrary, contentDescription = null) },
+                            label = { Text("Library") },
+                        )
+                        NavigationBarItem(
+                            selected = tab != ALL,
+                            onClick = {
+                                if (tab != ALL) openAlbum = null
+                                tab = "albums"
+                            },
+                            icon = { Icon(Icons.Outlined.PhotoAlbum, contentDescription = null) },
+                            label = { Text("Albums") },
+                        )
+                    }
+                },
+                // Each tab's own top bar handles the status bar.
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            ) { outer ->
+                val inner = Modifier.padding(bottom = outer.calculateBottomPadding()).consumeWindowInsets(outer)
+                when {
+                    tab == ALL -> LibraryScreen(model, assets, libraryGrid, inner, onSettings = { settings = true }, onOpen = {
+                        viewSource = ALL
+                        viewing = it.id
+                    })
+                    openAlbum == DELETED -> {
+                        BackHandler { openAlbum = null }
+                        AlbumScreen(
+                            "Recently Deleted", deletedAssets, model.media, inner,
+                            note = "Items are deleted for good after 30 days.",
+                            onBack = { openAlbum = null },
+                            onOpen = {
+                                viewSource = DELETED
+                                viewing = it.id
+                            },
+                        )
+                    }
+                    album != null -> {
+                        BackHandler { openAlbum = null }
+                        key(album.id) {
+                            AlbumScreen(album.name, albumAssets, model.media, inner, onBack = { openAlbum = null }, onOpen = {
+                                viewSource = album.id
+                                viewing = it.id
+                            })
+                        }
+                    }
+                    else -> {
+                        BackHandler { tab = ALL }
+                        AlbumsScreen(albums, byId, deletedAssets, model.media, inner, onOpen = { openAlbum = it })
+                    }
+                }
             }
         }
+
+        // What's happening, wherever the library's own bar isn't showing it.
+        val libraryShowing = editAsset == null && !settings && open == null && tab == ALL
+        if (status != null && !libraryShowing && editAsset == null) {
+            Surface(
+                shape = MaterialTheme.shapes.extraLarge,
+                tonalElevation = 6.dp,
+                shadowElevation = 6.dp,
+                modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp),
+            ) {
+                Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text(status ?: "", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(start = 10.dp))
+                }
+            }
+        }
+        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 80.dp))
     }
 }
 
@@ -168,12 +259,15 @@ private fun LibraryScreen(
     assets: List<Asset>,
     gridState: LazyGridState,
     modifier: Modifier,
+    onSettings: () -> Unit,
     onOpen: (Asset) -> Unit,
 ) {
     val status by model.status.collectAsStateWithLifecycle()
     val appleId by model.appleId.collectAsStateWithLifecycle()
     val scroll = TopAppBarDefaults.enterAlwaysScrollBehavior()
     var menu by remember { mutableStateOf(false) }
+    // The document picker, not the photo picker: that one strips locations.
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { model.importFrom(it) }
 
     // iCloud sends the library oldest first, so newer photos keep arriving
     // above what's on screen; stay at the top (the newest) unless scrolled.
@@ -192,6 +286,9 @@ private fun LibraryScreen(
                 TopAppBar(
                     title = { Titled("Photos", if (assets.isEmpty()) null else count(assets.size)) },
                     actions = {
+                        IconButton(onClick = { pick.launch(arrayOf("image/*", "video/*")) }) {
+                            Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = "Import Photos and Videos")
+                        }
                         IconButton(onClick = model::refresh, enabled = status == null) {
                             Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                         }
@@ -201,6 +298,14 @@ private fun LibraryScreen(
                                 appleId?.let {
                                     DropdownMenuItem(text = { Text(it) }, onClick = {}, enabled = false)
                                 }
+                                DropdownMenuItem(text = { Text("Upload from This Phone…") }, onClick = {
+                                    menu = false
+                                    onSettings()
+                                })
+                                DropdownMenuItem(text = { Text("Open iCloud Drive") }, onClick = {
+                                    menu = false
+                                    model.openDrive()
+                                })
                                 DropdownMenuItem(text = { Text("Sign Out") }, onClick = {
                                     menu = false
                                     model.signOut()
@@ -233,10 +338,11 @@ private fun LibraryScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AlbumScreen(
-    album: Album,
+    name: String,
     assets: List<Asset>,
     media: Media,
     modifier: Modifier,
+    note: String? = null,
     onBack: () -> Unit,
     onOpen: (Asset) -> Unit,
 ) {
@@ -246,7 +352,7 @@ private fun AlbumScreen(
         modifier = modifier.nestedScroll(scroll.nestedScrollConnection),
         topBar = {
             TopAppBar(
-                title = { Titled(album.name, count(assets.size)) },
+                title = { Titled(name, note ?: count(assets.size)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
                 },
@@ -263,9 +369,10 @@ private fun AlbumScreen(
 private fun AlbumsScreen(
     albums: List<Album>,
     byId: Map<String, Asset>,
+    deleted: List<Asset>,
     media: Media,
     modifier: Modifier,
-    onOpen: (Album) -> Unit,
+    onOpen: (String) -> Unit,
 ) {
     val scroll = TopAppBarDefaults.enterAlwaysScrollBehavior()
     // Smart albums (Favorites, Videos…) first, in Photos' order, leaving out
@@ -278,7 +385,7 @@ private fun AlbumsScreen(
         modifier = modifier.nestedScroll(scroll.nestedScrollConnection),
         topBar = { TopAppBar(title = { Text("Albums") }, scrollBehavior = scroll) },
     ) { padding ->
-        if (sorted.isEmpty()) {
+        if (sorted.isEmpty() && deleted.isEmpty()) {
             Empty("No albums yet", padding)
             return@Scaffold
         }
@@ -295,8 +402,21 @@ private fun AlbumsScreen(
         ) {
             items(sorted, key = { it.id }) { album ->
                 val members = remember(album, byId) { album.assetIds.mapNotNull(byId::get) }
+                AlbumTile(album.name, members, media, onClick = { onOpen(album.id) })
+            }
+            if (deleted.isNotEmpty()) {
+                item(key = "deleted") {
+                    AlbumTile("Recently Deleted", deleted, media, onClick = { onOpen(DELETED) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlbumTile(name: String, members: List<Asset>, media: Media, onClick: () -> Unit) {
                 val cover = remember(members) { members.maxByOrNull { it.taken } }
-                Column(Modifier.clickable { onOpen(album) }) {
+                Column(Modifier.clickable(onClick = onClick)) {
                     Box(
                         Modifier
                             .fillMaxWidth()
@@ -306,7 +426,7 @@ private fun AlbumsScreen(
                         cover?.let { Cover(it, media) }
                     }
                     Text(
-                        album.name,
+                        name,
                         style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -318,9 +438,6 @@ private fun AlbumsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-            }
-        }
-    }
 }
 
 @Composable

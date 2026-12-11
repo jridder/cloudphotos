@@ -1,7 +1,28 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
     id("com.chaquo.python")
+}
+
+// APKs are named after the app (CloudPhotos-release.apk), not app-release.apk.
+base {
+    archivesName = "CloudPhotos"
+}
+
+// Release builds are signed with the key named in
+// ~/.config/android-signing/cloudphotos-release.properties (storeFile,
+// storePassword, keyAlias, keyPassword), or the file CLOUDPHOTOS_SIGNING
+// points to. Cloud Photos and iCloud Drive must share it: Cloud Photos'
+// drive service only lets in apps signed with its own key. Without the
+// file, release builds fall back to the debug key.
+val releaseSigning = Properties().apply {
+    val file = File(
+        System.getenv("CLOUDPHOTOS_SIGNING")
+            ?: "${System.getProperty("user.home")}/.config/android-signing/cloudphotos-release.properties"
+    )
+    if (file.exists()) file.inputStream().use(::load)
 }
 
 android {
@@ -17,16 +38,26 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         ndk {
-            // Phones, and the x86_64 emulator.
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            // Phones, and the x86_64 emulator; -Pabis=arm64-v8a for a phone-only APK.
+            abiFilters += (project.findProperty("abis") as String? ?: "arm64-v8a,x86_64").split(",")
+        }
+    }
+
+    signingConfigs {
+        if (!releaseSigning.isEmpty) {
+            create("release") {
+                storeFile = file(releaseSigning.getProperty("storeFile"))
+                storePassword = releaseSigning.getProperty("storePassword")
+                keyAlias = releaseSigning.getProperty("keyAlias")
+                keyPassword = releaseSigning.getProperty("keyPassword")
+            }
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Sideloaded: sign with the debug key until there's a release key.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 
@@ -108,6 +139,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("io.coil-kt.coil3:coil-compose:3.6.3")
     implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.work:work-runtime-ktx:2.12.0")
+    implementation("androidx.exifinterface:exifinterface:1.4.2")
     implementation("androidx.media3:media3-ui:1.11.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     debugImplementation("androidx.compose.ui:ui-tooling")

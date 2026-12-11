@@ -23,6 +23,11 @@ data class Asset(
     val resources: Map<String, Resource>,
     val json: JSONObject,
 ) {
+    val original: Resource? get() = resources["original"]
+
+    /** The same asset, favorited or not. */
+    fun withFavorite(value: Boolean): Asset = parse(JSONObject(json.toString()).put("favorite", value))!!
+
     /** The same asset with fresh download URLs ({key: url} from the helper's `urls`). */
     fun withUrls(urls: JSONObject): Asset {
         val json = JSONObject(json.toString())
@@ -84,6 +89,23 @@ data class Album(val id: String, val name: String, val smart: Boolean, val asset
     }
 }
 
+/** An item in Recently Deleted and when iCloud removes it for good (Unix seconds). */
+data class Trashed(val asset: Asset, val expires: Double?) {
+    fun toJson(): JSONObject = JSONObject().put("asset", asset.json).put("expires", expires ?: JSONObject.NULL)
+
+    /** Whole days left, at least 1 while it's still there. */
+    fun daysLeft(now: Double = System.currentTimeMillis() / 1000.0): Int? =
+        expires?.let { maxOf(1, kotlin.math.ceil((it - now) / 86400).toInt()) }
+
+    companion object {
+        /** From the helper's {id, expires, asset}, or a saved entry; [known] fills in a missing asset. */
+        fun parse(o: JSONObject, known: (String) -> Asset? = { null }): Trashed? {
+            val asset = o.optJSONObject("asset")?.let(Asset::parse) ?: known(o.optString("id")) ?: return null
+            return Trashed(asset, o.optDouble("expires").takeIf { !it.isNaN() })
+        }
+    }
+}
+
 /** Newest first, as Photos shows them. */
 fun List<Asset>.newestFirst(): List<Asset> = sortedByDescending { it.taken }
 
@@ -94,7 +116,7 @@ fun List<Asset>.newestFirst(): List<Asset> = sortedByDescending { it.taken }
 class LibraryStore(dir: File) {
     private val file = File(dir, "library.json")
 
-    data class Saved(val syncToken: String?, val appleId: String?, val assets: List<Asset>, val albums: List<Album>)
+    data class Saved(val syncToken: String?, val appleId: String?, val assets: List<Asset>, val albums: List<Album>, val deleted: List<Trashed>)
 
     fun load(): Saved? = try {
         val o = JSONObject(file.readText())
@@ -104,17 +126,19 @@ class LibraryStore(dir: File) {
             o.optString("apple_id").ifEmpty { null },
             (0 until items.length()).mapNotNull { Asset.parse(items.getJSONObject(it)) },
             Album.parseAll(o.optJSONArray("albums")),
+            o.optJSONArray("deleted")?.let { a -> (0 until a.length()).mapNotNull { Trashed.parse(a.getJSONObject(it)) } } ?: emptyList(),
         )
     } catch (e: Exception) {
         null
     }
 
-    fun save(syncToken: String?, appleId: String?, assets: List<Asset>, albums: List<Album>) {
+    fun save(syncToken: String?, appleId: String?, assets: List<Asset>, albums: List<Album>, deleted: List<Trashed>) {
         val o = JSONObject()
         o.put("sync_token", syncToken ?: "")
         o.put("apple_id", appleId ?: "")
         o.put("assets", JSONArray().apply { assets.forEach { put(it.json) } })
         o.put("albums", JSONArray().apply { albums.forEach { put(it.toJson()) } })
+        o.put("deleted", JSONArray().apply { deleted.forEach { put(it.toJson()) } })
         val tmp = File(file.path + ".tmp")
         tmp.writeText(o.toString())
         tmp.renameTo(file)

@@ -1,6 +1,7 @@
 """Runs photos_helper (the desktop app's link to iCloud) inside the Android
-app. Helper.kt calls start() once, then call() for each request, always on
-one thread; streamed events go to the listener's onEvent(json)."""
+app, plus drive_helper (iCloud Drive for the Files app). Helper.kt calls
+start() once, then call() for each request; streamed events go to the
+listener's onEvent(json)."""
 import json
 import os
 import sys
@@ -35,8 +36,11 @@ def start(listener, home, timezone=None, fake_dir=None):
     import photos_helper
 
     photos_helper.emit = lambda message: listener.onEvent(json.dumps(message))
+    import drive_helper
+
     library = photos_helper.FakeLibrary(fake_dir) if fake_dir else photos_helper.ICloudLibrary()
     _methods = photos_helper.method_table(library)
+    _methods.update(drive_helper.methods(library, fake_dir))
 
 
 def call(method, params_json):

@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Cloud Photos' drive service; defined here too, so the order the two
+         apps are installed in doesn't matter. -->
+    <permission
+        android:name="com.jridder.cloudphotos.permission.ICLOUD_DRIVE"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.jridder.cloudphotos.permission.ICLOUD_DRIVE" />
+
+    <queries>
+        <package android:name="com.jridder.cloudphotos" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true">
+
+        <!-- Tapping iCloud Drive in Google's Files app, or the app icon:
+             iCloud Drive in Android's file browser. -->
+        <activity
+            android:name=".OpenActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <provider
+            android:name=".DriveDocumentsProvider"
+            android:authorities="com.jridder.iclouddrive.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+    </application>
+</manifest>

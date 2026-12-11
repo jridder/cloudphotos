@@ -14,3 +14,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "CloudPhotos"
 include(":app")
+include(":drive")

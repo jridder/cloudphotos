@@ -22,15 +22,23 @@ interface HelperListener {
 
 /**
  * The desktop app's photos_helper.py, run in this process through Chaquopy
- * (see android_bridge.py). Calls run one at a time on their own thread,
- * because pyicloud's session isn't safe to share.
+ * (see android_bridge.py). Photos calls run one at a time on their own
+ * thread; iCloud Drive calls (the Files app) get a second one, so browsing
+ * files doesn't wait behind a library scan. The two share the session, as
+ * icloud-linux's parallel folder listing does.
  */
 class Helper(private val context: Context) {
     private val dispatcher = Executors.newSingleThreadExecutor { Thread(it, "icloud-helper") }.asCoroutineDispatcher()
+    private val driveDispatcher = Executors.newFixedThreadPool(2) { Thread(it, "icloud-drive") }.asCoroutineDispatcher()
     private var bridge: PyObject? = null
 
     @Volatile
     private var onEvent: ((JSONObject) -> Unit)? = null
+
+    /** Whether the helper holds a working session (connect, or a sign-in, went through). */
+    @Volatile
+    var connected = false
+        private set
 
     /**
      * In debug builds, a fake library in the app's files (fake/library.json,
@@ -41,6 +49,7 @@ class Helper(private val context: Context) {
         context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0 && it.resolve("library.json").exists()
     }
 
+    @Synchronized
     private fun bridge(): PyObject = bridge ?: run {
         if (!Python.isStarted()) Python.start(AndroidPlatform(context))
         val module = Python.getInstance().getModule("android_bridge")
@@ -74,15 +83,46 @@ class Helper(private val context: Context) {
     ): JSONObject = withContext(dispatcher) {
         onEvent = events
         try {
-            val reply = JSONObject(bridge().callAttr("call", method, params.toString()).toString())
-            reply.optJSONObject("error")?.let {
-                throw HelperException(it.optString("code", "failed"), it.optString("message", "Something went wrong."))
-            }
-            reply.optJSONObject("result") ?: JSONObject()
-        } catch (e: PyException) {
-            throw HelperException("failed", e.message ?: "The iCloud helper failed.")
+            invoke(method, params)
         } finally {
             onEvent = null
+        }
+    }
+
+    /** An iCloud Drive call (drive_helper.py), connecting first if need be. */
+    suspend fun drive(method: String, params: JSONObject): JSONObject {
+        if (!connected) connect()
+        return withContext(driveDispatcher) {
+            try {
+                invoke(method, params)
+            } catch (e: HelperException) {
+                if (e.code != "not_connected") throw e
+                // Signed in again elsewhere meanwhile, or not yet: once more.
+                connect()
+                invoke(method, params)
+            }
+        }
+    }
+
+    private val app get() = context.applicationContext as CloudPhotosApp
+
+    /** Resumes the saved session (as the app does on start). */
+    suspend fun connect(): JSONObject =
+        call("connect", JSONObject().put("account", app.account.path).put("session_dir", app.sessionDir.path))
+
+    private fun invoke(method: String, params: JSONObject): JSONObject {
+        try {
+            val reply = JSONObject(bridge().callAttr("call", method, params.toString()).toString())
+            reply.optJSONObject("error")?.let {
+                val code = it.optString("code", "failed")
+                if (code == "needs_signin" || code == "not_configured" || code == "not_connected") connected = false
+                throw HelperException(code, it.optString("message", "Something went wrong."))
+            }
+            val result = reply.optJSONObject("result") ?: JSONObject()
+            if (method == "connect" || (method in setOf("signin", "verify") && result.has("apple_id"))) connected = true
+            return result
+        } catch (e: PyException) {
+            throw HelperException("failed", e.message ?: "The iCloud helper failed.")
         }
     }
 }

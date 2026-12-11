@@ -22,9 +22,9 @@ Methods:
   signin   {username, password, account, session_dir}
                                                -> {apple_id} or {needs_code: true}
   verify   {code}                              -> {apple_id}  (the two-factor code after signin)
-  scan     {}                                  -> {sync_token, recently_deleted: [{id, expires}]};
+  scan     {}                                  -> {sync_token, recently_deleted: [{id, expires, asset}]};
                                                   emits "assets" and "albums"
-  changes  {since}                             -> {sync_token, assets, trashed: [{id, expires}], removed: [id],
+  changes  {since}                             -> {sync_token, assets, trashed: [{id, expires, asset}], removed: [id],
                                                   albums_changed} since the token, or {full_scan: true}
   urls     {ids: [...], masters: {id: master}, stream?}
                                                -> {id: {key: url}} with fresh download URLs (and,
@@ -205,6 +205,12 @@ def expiry(asset):
     return value / 1000 if value > 1e11 else value
 
 
+def trashed_dict(asset):
+    """An item in Recently Deleted: its id, when iCloud purges it, and the
+    item itself (asset_dict), for apps that didn't already have it."""
+    return {"id": asset.id, "expires": expiry(asset), "asset": asset_dict(asset)}
+
+
 def record_value(record, field):
     """A field's value from a CKRecord or a raw record dict."""
     if isinstance(record, dict):
@@ -261,7 +267,10 @@ class ICloudLibrary:
         try:
             api.authenticate()
         except Exception as exc:
-            raise HelperError("needs_signin", f"iCloud needs you to sign in again ({exc}).")
+            if signin_failure(exc) or type(exc).__name__ == "PyiCloudNoStoredPasswordAvailableException":
+                raise HelperError("needs_signin", f"iCloud needs you to sign in again ({exc}).")
+            # Offline, or Apple having a moment: not a reason to sign in again.
+            raise HelperError("offline", f"Couldn't reach iCloud ({exc}).")
         if api.requires_2fa or api.requires_2sa:
             raise HelperError("needs_signin", "iCloud needs you to sign in again.")
         self.api = api
@@ -343,7 +352,7 @@ class ICloudLibrary:
                 continue
             if kind == "SmartPhotoAlbum" and album.name == DELETED_ALBUM:
                 # Kept locally until Apple purges them; mirrored away after.
-                recently_deleted = [{"id": a.id, "expires": expiry(a)} for a in album]
+                recently_deleted = [trashed_dict(a) for a in album]
                 continue
             if kind == "SmartPhotoAlbum":
                 if album.name not in SMART_ALBUMS:
@@ -391,7 +400,7 @@ class ICloudLibrary:
                 if asset is None or record_value(record, "isHidden"):
                     gone.add(asset_id)  # hidden items aren't part of the library
                 elif record_value(record, "isDeleted"):
-                    trashed.append({"id": asset_id, "expires": expiry(asset)})
+                    trashed.append(trashed_dict(asset))
                 else:
                     item = asset_dict(asset)
                     if item is not None:

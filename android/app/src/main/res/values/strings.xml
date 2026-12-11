@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Cloud Photos</string>
+    <string name="share_label">Add to iCloud Photos</string>
 </resources>

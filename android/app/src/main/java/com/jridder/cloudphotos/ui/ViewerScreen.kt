@@ -5,7 +5,9 @@ import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,6 +20,16 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.filled.MotionPhotosOn
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material3.CircularProgressIndicator
@@ -63,6 +75,23 @@ private val dateFormat = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIU
 /** What's playing: an asset's video ("original") or Live Photo motion ("live"). */
 private data class Playing(val id: String, val key: String)
 
+/** What the viewer offers for the item on screen. */
+sealed interface ViewerActions {
+    class Library(
+        val onFavorite: (Asset, Boolean) -> Unit,
+        val onShare: (Asset) -> Unit,
+        val onEdit: (Asset) -> Unit,
+        val onDelete: (Asset) -> Unit,
+        val onSaveToPhone: (Asset) -> Unit,
+    ) : ViewerActions
+
+    class Deleted(
+        val daysLeft: (Asset) -> Int?,
+        val onRecover: (Asset) -> Unit,
+        val onPurge: (Asset) -> Unit,
+    ) : ViewerActions
+}
+
 @Composable
 fun ViewerScreen(
     assets: List<Asset>,
@@ -72,7 +101,10 @@ fun ViewerScreen(
     onMessage: (String) -> Unit,
     onClose: () -> Unit,
     onPage: (Int) -> Unit,
+    actions: ViewerActions,
 ) {
+    var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    var menu by remember { mutableStateOf(false) }
     val pager = rememberPagerState(initialPage = start) { assets.size }
     var chrome by remember { mutableStateOf(true) }
     var playing by remember { mutableStateOf<Playing?>(null) }
@@ -124,9 +156,90 @@ fun ViewerScreen(
                         Icon(Icons.Filled.MotionPhotosOn, contentDescription = "Play Live Photo", tint = Color.White)
                     }
                 }
-                if (asset.favorite) {
-                    Icon(Icons.Filled.Favorite, contentDescription = "Favorite", tint = Color.White, modifier = Modifier.padding(12.dp))
+                if (actions is ViewerActions.Library) {
+                    Box {
+                        IconButton(onClick = { menu = true }) {
+                            Icon(Icons.Filled.MoreVert, contentDescription = "More", tint = Color.White)
+                        }
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Save to Phone") },
+                                leadingIcon = { Icon(Icons.Outlined.Download, contentDescription = null) },
+                                onClick = {
+                                    menu = false
+                                    actions.onSaveToPhone(asset)
+                                },
+                            )
+                        }
+                    }
                 }
+            }
+            // Hidden while playing: the player has its own controls there.
+            if (playing == null) {
+                ActionBar(asset, actions, Modifier.align(Alignment.BottomCenter)) { text, action -> confirm = text to action }
+            }
+        }
+    }
+
+    confirm?.let { (text, action) ->
+        AlertDialog(
+            onDismissRequest = { confirm = null },
+            text = { Text(text) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirm = null
+                    action()
+                }) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun ActionBar(asset: Asset, actions: ViewerActions, modifier: Modifier, confirm: (String, () -> Unit) -> Unit) {
+    Row(
+        modifier
+            .fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.6f))))
+            .navigationBarsPadding()
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        when (actions) {
+            is ViewerActions.Library -> {
+                IconButton(onClick = { actions.onShare(asset) }) {
+                    Icon(Icons.Outlined.Share, contentDescription = "Share", tint = Color.White)
+                }
+                IconButton(onClick = { actions.onFavorite(asset, !asset.favorite) }) {
+                    Icon(
+                        if (asset.favorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                        contentDescription = if (asset.favorite) "Unfavorite" else "Favorite",
+                        tint = Color.White,
+                    )
+                }
+                if (!asset.isVideo) {
+                    IconButton(onClick = { actions.onEdit(asset) }) {
+                        Icon(Icons.Outlined.Tune, contentDescription = "Edit", tint = Color.White)
+                    }
+                }
+                IconButton(onClick = {
+                    confirm("Delete this ${if (asset.isVideo) "video" else "photo"}? It goes to Recently Deleted for 30 days.") {
+                        actions.onDelete(asset)
+                    }
+                }) {
+                    Icon(Icons.Outlined.Delete, contentDescription = "Delete", tint = Color.White)
+                }
+            }
+            is ViewerActions.Deleted -> {
+                TextButton(onClick = { actions.onRecover(asset) }) { Text("Recover", color = Color.White) }
+                actions.daysLeft(asset)?.let {
+                    Text(if (it == 1) "1 day left" else "$it days left", color = Color.White.copy(alpha = 0.75f), style = MaterialTheme.typography.bodySmall)
+                }
+                TextButton(onClick = {
+                    confirm("Delete this for good? It can't be recovered.") { actions.onPurge(asset) }
+                }) { Text("Delete", color = Color.White) }
             }
         }
     }
